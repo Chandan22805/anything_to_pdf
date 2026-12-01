@@ -46,6 +46,8 @@ class MainWindow(QMainWindow):
         self._counter = counter or FilenameCounter()
         self._worker: PdfWorker | None = None
         self._last_output_path: Path | None = None
+        self._last_open_dir: Path = Path.home()
+        self._last_save_dir: Path = Path.home()
 
         self._setup_window()
         self._setup_ui()
@@ -84,9 +86,10 @@ class MainWindow(QMainWindow):
 
     def _build_header(self) -> QWidget:
         header = QWidget()
+        header.setObjectName("appHeader")
         header.setStyleSheet(
             """
-            QWidget {
+            #appHeader {
                 background: qlineargradient(
                     x1:0, y1:0, x2:1, y2:0,
                     stop:0 #1A73E8, stop:1 #0D47A1
@@ -178,9 +181,10 @@ class MainWindow(QMainWindow):
 
         # Drop zone border frame
         self._drop_frame = QWidget()
+        self._drop_frame.setObjectName("dropFrame")
         self._drop_frame.setStyleSheet(
             """
-            QWidget {
+            #dropFrame {
                 background: #FFFFFF;
                 border: 2px dashed #BDBDBD;
                 border-radius: 12px;
@@ -196,9 +200,6 @@ class MainWindow(QMainWindow):
         frame_layout.addWidget(self._arrange)
 
         layout.addWidget(self._drop_frame, stretch=1)
-
-        # Accept drops on the whole section
-        section.setAcceptDrops(True)
         return section
 
     def _build_footer(self) -> QWidget:
@@ -303,14 +304,16 @@ class MainWindow(QMainWindow):
         paths, _ = QFileDialog.getOpenFileNames(
             self,
             "Select Images or PDF Files",
-            str(Path.home()),
+            str(self._last_open_dir),
             "Supported Files (*.jpg *.jpeg *.png *.webp *.pdf);;"
             "Images (*.jpg *.jpeg *.png *.webp);;"
             "PDF Files (*.pdf);;"
             "All Files (*)",
         )
         if paths:
-            self._arrange.add_files([Path(p) for p in paths])
+            selected = [Path(p) for p in paths]
+            self._last_open_dir = selected[0].parent
+            self._arrange.add_files(selected)
 
     def _on_clear_all(self) -> None:
         if self._arrange.is_empty():
@@ -355,48 +358,73 @@ class MainWindow(QMainWindow):
             return
 
         suggested = self._counter.peek()
-        save_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save PDF As",
-            str(Path.home() / suggested),
-            "PDF Files (*.pdf)",
-        )
-        if not save_path:
-            return  # User cancelled
-
-        destination = Path(save_path)
-        if destination.suffix.lower() != ".pdf":
-            destination = destination.with_suffix(".pdf")
-
-        # Conflict check (belt-and-suspenders; engine also checks)
-        if destination.exists():
-            reply = QMessageBox.warning(
+        overwrite = False
+        while True:
+            save_path, _ = QFileDialog.getSaveFileName(
                 self,
-                "File Already Exists",
-                f'"{destination.name}" already exists in this folder.\n\n'
-                "Do you want to replace it?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
+                "Save PDF As",
+                str(self._last_save_dir / suggested),
+                "PDF Files (*.pdf)",
+                options=QFileDialog.Option.DontConfirmOverwrite,
             )
-            if reply != QMessageBox.StandardButton.Yes:
-                return
-            # Remove it so the engine won't raise ConflictError
-            destination.unlink()
+            if not save_path:
+                return  # User cancelled
 
-        self._start_generation(items, destination)
+            destination = Path(save_path)
+            if destination.suffix.lower() != ".pdf":
+                destination = destination.with_suffix(".pdf")
+            self._last_save_dir = destination.parent
 
-    def _start_generation(self, items: list[FileItem], destination: Path) -> None:
+            if destination.exists():
+                reply = QMessageBox.warning(
+                    self,
+                    "File Already Exists",
+                    f'"{destination.name}" already exists in this folder.\n\n'
+                    "Do you want to replace it, or choose a different location?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply == QMessageBox.StandardButton.Cancel:
+                    return
+                if reply == QMessageBox.StandardButton.No:
+                    # Let user pick a different folder or filename
+                    suggested = destination.name
+                    continue
+                overwrite = True
+            else:
+                overwrite = False
+            break
+
+        self._start_generation(items, destination, overwrite=overwrite)
+
+    def _start_generation(
+        self,
+        items: list[FileItem],
+        destination: Path,
+        overwrite: bool = False,
+    ) -> None:
         self._set_ui_busy(True)
         self._progress_bar.setVisible(True)
         self._progress_bar.setRange(0, len(items))
         self._progress_bar.setValue(0)
         self._progress_bar.setFormat("Starting…")
 
-        self._worker = PdfWorker(items, destination, self)
+        self._worker = PdfWorker(items, destination, self, overwrite=overwrite)
         self._worker.progress.connect(self._on_progress)
         self._worker.finished.connect(self._on_generation_finished)
         self._worker.failed.connect(self._on_generation_failed)
         self._worker.start()
+
+    def closeEvent(self, event) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            QMessageBox.information(
+                self,
+                "PDF Creation in Progress",
+                "Please wait a moment for your PDF to finish saving.",
+            )
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def _on_progress(self, current: int, total: int, label: str) -> None:
         self._progress_bar.setValue(current)

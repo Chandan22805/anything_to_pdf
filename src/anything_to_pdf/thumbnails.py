@@ -30,29 +30,28 @@ def make_thumbnail(path: Path, is_pdf: bool) -> QPixmap:
 def _make_image_thumbnail(path: Path) -> QPixmap:
     """Load image, correct orientation, return square-ish thumbnail."""
     try:
-        img = Image.open(path)
-        img = ImageOps.exif_transpose(img)
+        with Image.open(path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
 
-        # Convert to RGBA for safe compositing.
-        if img.mode != "RGBA":
-            img = img.convert("RGBA")
+            # Convert to RGBA for safe compositing.
+            if img.mode != "RGBA":
+                img = img.convert("RGBA")
 
-        # Fit inside a square, preserving aspect ratio.
-        img.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.LANCZOS)
+            # Fit inside a square, preserving aspect ratio.
+            img.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.LANCZOS)
 
-        # Create white background and centre the thumbnail.
-        bg = Image.new("RGBA", (THUMB_SIZE, THUMB_SIZE), (255, 255, 255, 255))
-        offset_x = (THUMB_SIZE - img.width) // 2
-        offset_y = (THUMB_SIZE - img.height) // 2
-        bg.paste(img, (offset_x, offset_y), img)
-        bg = bg.convert("RGB")
+            # Create white background and centre the thumbnail.
+            bg = Image.new("RGBA", (THUMB_SIZE, THUMB_SIZE), (255, 255, 255, 255))
+            offset_x = (THUMB_SIZE - img.width) // 2
+            offset_y = (THUMB_SIZE - img.height) // 2
+            bg.paste(img, (offset_x, offset_y), img)
+            bg = bg.convert("RGB")
 
-        # Convert PIL → QPixmap via raw bytes.
-        buf = io.BytesIO()
-        bg.save(buf, format="PNG")
-        buf.seek(0)
-        qimage = QImage.fromData(buf.getvalue())
-        return QPixmap.fromImage(qimage)
+            # Convert PIL → QPixmap via raw bytes.
+            with io.BytesIO() as buf:
+                bg.save(buf, format="PNG")
+                qimage = QImage.fromData(buf.getvalue())
+            return QPixmap.fromImage(qimage)
     except Exception as exc:
         logger.warning("Could not generate thumbnail for %s: %s", path, exc)
         return _make_error_icon()

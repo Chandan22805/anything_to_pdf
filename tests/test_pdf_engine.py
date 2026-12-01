@@ -304,3 +304,85 @@ class TestErrorHandling:
         # Last call should be (1, 1) indicating "Saving"
         # (progress called with total to indicate saving step)
         assert calls[-1][1] >= 1
+
+    def test_password_protected_pdf_raises_generation_error(self, tmp_path, output_pdf):
+        from pypdf import PdfWriter
+        enc_path = tmp_path / "secret.pdf"
+        w = PdfWriter()
+        w.add_blank_page(width=200, height=200)
+        w.encrypt("password123")
+        with open(enc_path, "wb") as f:
+            w.write(f)
+
+        with pytest.raises(GenerationError, match="password-protected"):
+            generate_pdf(make_items(enc_path), output_pdf)
+        assert not output_pdf.exists()
+
+    def test_zero_byte_image_and_pdf_raise_generation_error(self, tmp_path, output_pdf):
+        empty_img = tmp_path / "empty.jpg"
+        empty_img.write_bytes(b"")
+        with pytest.raises(GenerationError, match="empty"):
+            generate_pdf(make_items(empty_img), output_pdf)
+
+        empty_pdf = tmp_path / "empty.pdf"
+        empty_pdf.write_bytes(b"")
+        with pytest.raises(GenerationError, match="empty"):
+            generate_pdf(make_items(empty_pdf), output_pdf)
+
+    def test_overwrite_true_replaces_only_on_success(self, tmp_path):
+        dest = tmp_path / "existing.pdf"
+        dest.write_bytes(b"original content")
+        bad_img = tmp_path / "bad.jpg"
+        bad_img.write_bytes(b"corrupt")
+
+        # Failure must NOT delete or overwrite existing file
+        with pytest.raises(GenerationError):
+            generate_pdf(make_items(bad_img), dest, overwrite=True)
+        assert dest.read_bytes() == b"original content"
+
+        # Success with overwrite=True replaces it with valid PDF
+        good_img = save_jpeg(tmp_path / "good.jpg")
+        generate_pdf(make_items(good_img), dest, overwrite=True)
+        assert count_pages(dest) == 1
+
+    def test_exif_orientation_applied(self, tmp_path, output_pdf):
+        img_path = tmp_path / "exif_rot.jpg"
+        img = Image.new("RGB", (400, 200), (10, 20, 30))
+        exif = img.getexif()
+        exif[0x0112] = 6  # Rotate 90 CW -> portrait
+        img.save(img_path, exif=exif)
+
+        generate_pdf(make_items(img_path), output_pdf)
+        reader = PdfReader(str(output_pdf))
+        page = reader.pages[0]
+        assert float(page.mediabox.height) > float(page.mediabox.width)
+
+    def test_extremely_narrow_large_image_does_not_zero_dimension(self, tmp_path, output_pdf):
+        img_path = tmp_path / "skinny.png"
+        Image.new("RGB", (5000, 1), (255, 0, 0)).save(img_path)
+        generate_pdf(make_items(img_path), output_pdf)
+        assert count_pages(output_pdf) == 1
+
+    def test_page_order_verified_by_page_dimensions(self, tmp_path, output_pdf):
+        from pypdf import PdfWriter
+        img_path = save_jpeg(tmp_path / "wide.jpg", width=400, height=200)
+        pdf_path = tmp_path / "tall.pdf"
+        pw = PdfWriter()
+        pw.add_blank_page(width=200, height=600)
+        with open(pdf_path, "wb") as f:
+            pw.write(f)
+
+        # Order: image first, then PDF
+        generate_pdf(make_items(img_path, pdf_path), output_pdf)
+        r1 = PdfReader(str(output_pdf))
+        assert float(r1.pages[0].mediabox.width) > float(r1.pages[0].mediabox.height)
+        assert float(r1.pages[1].mediabox.width) == pytest.approx(200.0)
+        assert float(r1.pages[1].mediabox.height) == pytest.approx(600.0)
+
+        # Order: PDF first, then image
+        out2 = tmp_path / "out2.pdf"
+        generate_pdf(make_items(pdf_path, img_path), out2)
+        r2 = PdfReader(str(out2))
+        assert float(r2.pages[0].mediabox.width) == pytest.approx(200.0)
+        assert float(r2.pages[0].mediabox.height) == pytest.approx(600.0)
+        assert float(r2.pages[1].mediabox.width) > float(r2.pages[1].mediabox.height)

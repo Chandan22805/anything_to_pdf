@@ -53,6 +53,7 @@ def generate_pdf(
     items: list[FileItem],
     destination: Path,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    overwrite: bool = False,
 ) -> None:
     """
     Combine *items* into a single PDF saved at *destination*.
@@ -65,18 +66,21 @@ def generate_pdf(
         Full path of the output PDF file.
     progress_callback:
         Optional callable(current, total, label) for progress reporting.
+    overwrite:
+        If False (default), raises ConflictError when *destination* exists.
+        If True, replaces *destination* only after full in-memory generation succeeds.
 
     Raises
     ------
     ConflictError
-        If the destination file already exists.
+        If the destination file already exists and *overwrite* is False.
     GenerationError
         On any other processing failure.
     """
     if not items:
         raise GenerationError("No files to combine.")
 
-    if destination.exists():
+    if not overwrite and destination.exists():
         raise ConflictError(
             f'A file named "{destination.name}" already exists in the selected folder.\n\n'
             "Please choose a different destination folder or rename the existing file."
@@ -93,6 +97,13 @@ def generate_pdf(
                 progress_callback(idx, total, label)
             logger.debug("Processing item %d/%d: %s", idx + 1, total, item.path)
 
+            if not item.path.exists():
+                raise GenerationError(f'Could not find the file "{item.display_name}".')
+            if item.path.stat().st_size == 0:
+                raise GenerationError(
+                    f'"{item.display_name}" is empty and cannot be added.'
+                )
+
             if item.is_pdf:
                 _merge_pdf(writer, item)
             else:
@@ -104,8 +115,8 @@ def generate_pdf(
         writer.write(output_buffer)
         pdf_bytes = output_buffer.getvalue()
 
-        # Atomic-ish write: only create the file if everything succeeded.
-        _write_file(destination, pdf_bytes)
+        # Only touch disk after the entire PDF has been built in memory.
+        _write_file(destination, pdf_bytes, overwrite=overwrite)
 
     except (ConflictError, GenerationError):
         raise
@@ -137,7 +148,8 @@ def generate_pdf(
 def _merge_pdf(writer: PdfWriter, item: FileItem) -> None:
     """Append all pages of an existing PDF into *writer*."""
     try:
-        reader = PdfReader(str(item.path))
+        pdf_stream = io.BytesIO(item.path.read_bytes())
+        reader = PdfReader(pdf_stream)
         if reader.is_encrypted:
             raise GenerationError(
                 f'"{item.display_name}" is password-protected.\n\n'
@@ -153,6 +165,12 @@ def _merge_pdf(writer: PdfWriter, item: FileItem) -> None:
         logger.debug("Merged %d page(s) from %s", len(reader.pages), item.path)
     except GenerationError:
         raise
+    except FileNotFoundError:
+        raise GenerationError(f'Could not find the file "{item.display_name}".')
+    except PermissionError:
+        raise GenerationError(
+            f'Permission denied when reading "{item.display_name}".'
+        )
     except Exception as exc:
         logger.exception("Failed to read PDF: %s", item.path)
         raise GenerationError(
@@ -164,73 +182,49 @@ def _merge_pdf(writer: PdfWriter, item: FileItem) -> None:
 def _add_image(writer: PdfWriter, item: FileItem) -> None:
     """Convert an image file into a PDF page and add it to *writer*."""
     try:
-        img = Image.open(item.path)
-        img.verify()  # Detect truncated/corrupted files early
-        img = Image.open(item.path)  # Re-open after verify (verify closes stream)
+        with Image.open(item.path) as opened:
+            opened.verify()  # Detect truncated/corrupted files early
 
-        # Apply EXIF orientation so portrait photos aren't rotated.
-        img = ImageOps.exif_transpose(img)
+        with Image.open(item.path) as raw_img:
+            # Apply EXIF orientation so portrait photos aren't rotated.
+            img = ImageOps.exif_transpose(raw_img)
 
-        # Convert to RGB so we can write JPEG into the PDF page.
-        if img.mode in ("RGBA", "P", "LA"):
-            background = Image.new("RGB", img.size, (255, 255, 255))
-            if img.mode == "P":
-                img = img.convert("RGBA")
-            background.paste(img, mask=img.split()[-1] if img.mode in ("RGBA", "LA") else None)
-            img = background
-        elif img.mode != "RGB":
-            img = img.convert("RGB")
+            # Convert to RGB so we can write JPEG into the PDF page.
+            if img.mode in ("RGBA", "P", "LA"):
+                background = Image.new("RGB", img.size, (255, 255, 255))
+                if img.mode == "P":
+                    img = img.convert("RGBA")
+                background.paste(img, mask=img.split()[-1] if img.mode in ("RGBA", "LA") else None)
+                img = background
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
 
-        # Downscale extremely large images to avoid memory exhaustion.
-        w, h = img.size
-        if max(w, h) > MAX_IMAGE_DIMENSION:
-            scale = MAX_IMAGE_DIMENSION / max(w, h)
-            new_size = (int(w * scale), int(h * scale))
-            img = img.resize(new_size, Image.LANCZOS)
-            logger.debug("Downscaled image from %dx%d to %dx%d", w, h, *new_size)
+            # Downscale extremely large images to avoid memory exhaustion.
+            w, h = img.size
+            if max(w, h) > MAX_IMAGE_DIMENSION:
+                scale = MAX_IMAGE_DIMENSION / max(w, h)
+                new_size = (max(1, round(w * scale)), max(1, round(h * scale)))
+                img = img.resize(new_size, Image.LANCZOS)
+                logger.debug("Downscaled image from %dx%d to %dx%d", w, h, *new_size)
 
-        # Encode the image into JPEG bytes in memory.
-        img_buffer = io.BytesIO()
-        img.save(img_buffer, format="JPEG", quality=IMAGE_JPEG_QUALITY, optimize=True)
-        img_buffer.seek(0)
-        img_bytes = img_buffer.getvalue()
+            # Encode the image into JPEG bytes in memory.
+            with io.BytesIO() as img_buffer:
+                img.save(img_buffer, format="JPEG", quality=IMAGE_JPEG_QUALITY, optimize=True)
+                img_bytes = img_buffer.getvalue()
 
-        # Build a minimal PDF page that contains the image at its natural size.
-        # PDF user units default to 1/72 inch; we target 150 DPI for a good
-        # balance of size and quality.
-        dpi = 150
-        pts_w = img.width * 72 / dpi
-        pts_h = img.height * 72 / dpi
+            # Build a minimal PDF page that contains the image at its natural size.
+            # PDF user units default to 1/72 inch; we target 150 DPI for a good
+            # balance of size and quality.
+            dpi = 150
+            pts_w = img.width * 72 / dpi
+            pts_h = img.height * 72 / dpi
 
-        from pypdf import PdfWriter as _PdfWriter
-        from pypdf.generic import (
-            ArrayObject,
-            DecodedStreamObject,
-            DictionaryObject,
-            FloatObject,
-            NameObject,
-            NumberObject,
-            RectangleObject,
-        )
+            page_obj = _build_image_page(img_bytes, img.width, img.height, pts_w, pts_h)
+            writer.add_page(page_obj)
 
-        # Build a minimal single-page PDF in memory via a temporary writer,
-        # then copy that page into the main writer.
-        tmp_writer = _PdfWriter()
-        page = tmp_writer.add_blank_page(width=pts_w, height=pts_h)
-
-        tmp_writer.add_page(page)
-
-        # Use pypdf's image embedding helper (available since pypdf 3.x).
-        # This embeds the JPEG bytes as an XObject.
-        from pypdf import PageObject
-
-        page_obj = _build_image_page(img_bytes, img.width, img.height, pts_w, pts_h)
-        writer.add_page(page_obj)
-
-        logger.debug(
-            "Added image page %dx%d px → %.1f×%.1f pt", img.width, img.height, pts_w, pts_h
-        )
-        img_buffer.close()
+            logger.debug(
+                "Added image page %dx%d px → %.1f×%.1f pt", img.width, img.height, pts_w, pts_h
+            )
 
     except GenerationError:
         raise
@@ -315,17 +309,19 @@ def _build_image_page(
     return page
 
 
-def _write_file(destination: Path, data: bytes) -> None:
-    """Write *data* to *destination*, ensuring no partial file on failure."""
+def _write_file(destination: Path, data: bytes, overwrite: bool = False) -> None:
+    """Write *data* to *destination*, ensuring no partial new file remains on failure."""
+    existed_before = destination.exists()
     try:
         destination.write_bytes(data)
     except Exception:
-        # Remove partial file if writing failed mid-way.
-        try:
-            if destination.exists():
-                os.remove(destination)
-        except OSError:
-            pass
+        # Remove partial file only if we created a new file and writing failed mid-way.
+        if not existed_before and not overwrite:
+            try:
+                if destination.exists():
+                    os.remove(destination)
+            except OSError:
+                pass
         raise
 
 

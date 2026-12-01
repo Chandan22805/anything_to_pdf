@@ -145,6 +145,90 @@ class TestArrangeAreaOrdering:
         area.remove_all()
         assert changed_count[0] == 1
 
+    def test_remove_middle_card_preserves_remaining_order(self, qt_app, tmp_path):
+        from anything_to_pdf.arrange_area import ArrangeArea
+        area = ArrangeArea()
+        p1 = save_jpeg(tmp_path / "1.jpg")
+        p2 = save_png(tmp_path / "2.png")
+        p3 = save_pdf(tmp_path / "3.pdf")
+        area.add_files([p1, p2, p3])
+        area._cards[1]._remove_btn.click()
+        qt_app.processEvents()
+        assert [i.path for i in area.file_items] == [p1, p3]
+
+    def test_horizontal_reorder_and_add_after(self, qt_app, tmp_path):
+        from anything_to_pdf.arrange_area import ArrangeArea
+        area = ArrangeArea()
+        p1 = save_jpeg(tmp_path / "1.jpg")
+        p2 = save_png(tmp_path / "2.png")
+        p3 = save_pdf(tmp_path / "3.pdf")
+        area.add_files([p1, p2, p3])
+        # Move first item to the end (index 3)
+        area._reorder(0, 3)
+        assert [i.path for i in area.file_items] == [p2, p3, p1]
+        p4 = save_webp(tmp_path / "4.webp")
+        area.add_files([p4])
+        assert [i.path for i in area.file_items] == [p2, p3, p1, p4]
+
+    def test_directories_are_rejected(self, qt_app, tmp_path):
+        from anything_to_pdf.arrange_area import ArrangeArea
+        area = ArrangeArea()
+        sub = tmp_path / "subdir"
+        sub.mkdir()
+        rejected = []
+        area.unsupported_dropped.connect(lambda names: rejected.extend(names))
+        area.add_files([sub])
+        assert area.is_empty()
+        assert rejected == ["subdir"]
+
+
+class TestMainWindowWorkflow:
+
+    def test_main_window_end_to_end_counter_and_generation(self, qt_app, tmp_path, monkeypatch):
+        from pypdf import PdfReader
+        from PySide6.QtWidgets import QMessageBox
+        from anything_to_pdf.counter import FilenameCounter
+        from anything_to_pdf.main_window import MainWindow
+
+        counter = FilenameCounter(tmp_path / "settings.json")
+        win = MainWindow(counter=counter)
+        monkeypatch.setattr(win, "_show_success_dialog", lambda path: None)
+        monkeypatch.setattr(QMessageBox, "critical", lambda *a, **kw: QMessageBox.StandardButton.Ok)
+
+        assert not win._create_btn.isEnabled()
+
+        p1 = save_jpeg(tmp_path / "a.jpg")
+        p2 = save_pdf(tmp_path / "b.pdf", num_pages=2)
+        win._arrange.add_files([p1, p2])
+        qt_app.processEvents()
+
+        assert win._create_btn.isEnabled()
+        assert win._info_label.text() == "2 files"
+
+        out1 = tmp_path / counter.peek()
+        win._start_generation(win._arrange.file_items, out1)
+        win._worker.wait(5000)
+        qt_app.processEvents()
+
+        assert out1.name == "combined1.pdf"
+        assert out1.exists()
+        assert len(PdfReader(str(out1)).pages) == 3
+        assert counter.peek() == "combined2.pdf"
+
+        # Failure must NOT advance the counter
+        bad = tmp_path / "corrupt.jpg"
+        bad.write_bytes(b"not an image")
+        win._arrange.remove_all()
+        win._arrange.add_files([bad])
+        out2 = tmp_path / counter.peek()
+        win._start_generation(win._arrange.file_items, out2)
+        win._worker.wait(5000)
+        qt_app.processEvents()
+
+        assert not out2.exists()
+        assert counter.peek() == "combined2.pdf"
+        win.close()
+
 
 # ---------------------------------------------------------------------------
 # FileItem tests

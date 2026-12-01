@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QScrollArea,
     QSizePolicy,
+    QStackedLayout,
     QVBoxLayout,
     QWidget,
 )
@@ -50,9 +51,8 @@ class ArrangeArea(QWidget):
     # ------------------------------------------------------------------
 
     def _setup_ui(self) -> None:
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        self._stack = QStackedLayout(self)
+        self._stack.setContentsMargins(0, 0, 0, 0)
 
         # Scroll area
         self._scroll = QScrollArea()
@@ -80,18 +80,17 @@ class ArrangeArea(QWidget):
 
         # Inner container that holds the cards
         self._container = QWidget()
-        self._container.setStyleSheet("background: transparent;")
+        self._container.setStyleSheet("background: transparent; border: none;")
         self._cards_layout = QHBoxLayout(self._container)
         self._cards_layout.setContentsMargins(16, 12, 16, 12)
         self._cards_layout.setSpacing(14)
         self._cards_layout.addStretch()   # pushes cards left-to-right naturally
 
         self._scroll.setWidget(self._container)
-        outer.addWidget(self._scroll)
 
-        # Drop-zone overlay shown when list is empty
+        # Drop-zone hint shown centered when list is empty
         self._drop_hint = QLabel(
-            "📂  Drop files here, or click  Add Files  above"
+            "📂  Drop images or PDFs here, or click  Add Files  above"
         )
         self._drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._drop_hint.setStyleSheet(
@@ -99,13 +98,17 @@ class ArrangeArea(QWidget):
             color: #9E9E9E;
             font-size: 15px;
             padding: 20px;
+            border: none;
+            background: transparent;
             """
         )
-        outer.addWidget(self._drop_hint)
+
+        self._stack.addWidget(self._drop_hint)
+        self._stack.addWidget(self._scroll)
 
         self._update_hint_visibility()
 
-        # Accept drops
+        # Accept drops on the ArrangeArea and scroll area
         self.setAcceptDrops(True)
         self._scroll.setAcceptDrops(True)
         self._container.setAcceptDrops(True)
@@ -119,13 +122,13 @@ class ArrangeArea(QWidget):
         return [c.item for c in self._cards]
 
     def add_files(self, paths: list[Path]) -> None:
-        """Add *paths* to the arrangement area, skipping duplicates."""
+        """Add *paths* to the arrangement area, skipping duplicates and unsupported items."""
         existing = {c.item.path for c in self._cards}
         rejected: list[str] = []
         added = False
         for path in paths:
-            if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                rejected.append(path.name)
+            if path.is_dir() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                rejected.append(path.name or str(path))
                 continue
             if path in existing:
                 continue
@@ -139,6 +142,8 @@ class ArrangeArea(QWidget):
 
     def remove_all(self) -> None:
         """Remove all cards."""
+        if not self._cards:
+            return
         for card in list(self._cards):
             self._remove_card(card)
         self.files_changed.emit()
@@ -170,7 +175,10 @@ class ArrangeArea(QWidget):
         self._update_hint_visibility()
 
     def _update_hint_visibility(self) -> None:
-        self._drop_hint.setVisible(len(self._cards) == 0)
+        if len(self._cards) == 0:
+            self._stack.setCurrentWidget(self._drop_hint)
+        else:
+            self._stack.setCurrentWidget(self._scroll)
 
     def _on_remove_requested(self, card: FileCard) -> None:
         self._remove_card(card)
@@ -216,13 +224,15 @@ class ArrangeArea(QWidget):
 
         elif mime.hasFormat("application/x-filecardid") and self._dragged_card:
             # Card being reordered
-            drop_pos = event.position().toPoint()
-            target_index = self._card_index_at(drop_pos)
-            source_index = self._cards.index(self._dragged_card)
+            if self._dragged_card in self._cards:
+                drop_pos = event.position().toPoint()
+                target_index = self._card_index_at(drop_pos)
+                source_index = self._cards.index(self._dragged_card)
+                final_index = target_index - 1 if target_index > source_index else target_index
 
-            if target_index != source_index and target_index >= 0:
-                self._reorder(source_index, target_index)
-                self.files_changed.emit()
+                if final_index != source_index and target_index >= 0:
+                    self._reorder(source_index, target_index)
+                    self.files_changed.emit()
 
             self._dragged_card = None
             event.acceptProposedAction()

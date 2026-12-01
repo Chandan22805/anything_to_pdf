@@ -73,6 +73,7 @@ class FileCard(QFrame):
 
         # Remove button (top-right)
         btn_row_widget = QWidget()
+        btn_row_widget.setStyleSheet("background: transparent; border: none;")
         from PySide6.QtWidgets import QHBoxLayout
         btn_row = QHBoxLayout(btn_row_widget)
         btn_row.setContentsMargins(0, 0, 0, 0)
@@ -188,6 +189,7 @@ class FileCard(QFrame):
 
     def _start_drag(self) -> None:
         """Initiate a Qt drag operation for this card."""
+        self._drag_start = None
         self.drag_started.emit(self)
         drag = QDrag(self)
         mime = QMimeData()

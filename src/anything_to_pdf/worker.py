@@ -27,10 +27,12 @@ class PdfWorker(QThread):
         items: list[FileItem],
         destination: Path,
         parent=None,
+        overwrite: bool = False,
     ):
         super().__init__(parent)
         self._items = items
         self._destination = destination
+        self._overwrite = overwrite
 
     def run(self) -> None:
         try:
@@ -38,6 +40,7 @@ class PdfWorker(QThread):
                 self._items,
                 self._destination,
                 progress_callback=lambda cur, tot, lbl: self.progress.emit(cur, tot, lbl),
+                overwrite=self._overwrite,
             )
             self.finished.emit(str(self._destination))
         except GenerationError as exc:

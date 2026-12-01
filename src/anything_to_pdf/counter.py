@@ -18,7 +18,10 @@ def _settings_path() -> Path:
     else:
         base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     directory = base / "AnythingToPDF"
-    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.warning("Could not create settings directory %s: %s", directory, exc)
     return directory / "settings.json"
 
 
